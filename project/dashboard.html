@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KV Cache Replay</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: #f3f6fa; color: #172737; font: 16px/1.55 system-ui, sans-serif }
+header { background: #132c46; color: white; padding: 22px 5vw }
+h1 { margin: 0; font-size: 27px }
+header p { margin: 4px 0; color: #a3dbe5 }
+main { width: min(1140px,92%); margin: 26px auto }
+section { padding: 18px 24px 24px; background: white; border: 1px solid #dfe7ee; border-radius: 8px; margin-top: 18px }
+nav { display: flex; gap: 14px; flex-wrap: wrap; align-items: center }
+select,button { font: inherit; border: 1px solid #b8c8d8; border-radius: 5px; padding: 8px; background: white }
+button { background: #176a83; color: white; padding-inline: 24px; cursor: pointer }
+button:disabled { background: #557688; cursor: wait }
+small,#status { color: #48647a }
+h2 { font-size: 19px; margin: 4px 0 10px }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 15px }
+th,td { text-align: right; padding: 10px; border-bottom: 1px solid #dfe7ee }
+th:first-child,td:first-child { text-align: left }
+th { background: #eff4f8 }
+.plot { overflow-x: auto }
+svg,table { min-width: 740px }
+svg { width: 100%; font-size: 14px }
+</style>
+</head>
+<body>
+<header><h1>KV Cache Replay</h1><p>合成轨迹上的缓存策略比较</p></header>
+<main>
+<nav>
+<label>访问负载 <select id="workload">
+<option value="phase_shift">热点切换</option><option value="chat_reuse">对话重用</option>
+<option value="context_scan">上下文扫描</option></select></label>
+<label>统计口径 <select id="metric"><option value="byte_hit_rate">字节命中率</option><option value="hit_rate">请求命中率</option></select></label>
+<button type="button" id="run">运行回放</button>
+<span id="status" role="status">正在读取结果</span>
+</nav>
+<div id="results" hidden>
+<section>
+<h2 id="heading">命中率与容量</h2>
+<div class="plot"><svg id="chart" viewBox="0 0 1100 284" role="img" aria-label="各策略在不同容量下的命中率"></svg></div>
+<small>每个租户独立分配缓存。DART 在每批 32 个已到达请求中统计等待需求，需求相同时按 LRU 淘汰。</small>
+</section>
+<section class="plot">
+<h2>回放计数</h2>
+<table><thead><tr><th>策略</th><th>每租户配额</th><th>命中次数</th><th>请求命中率</th><th>字节命中率</th><th>回源量</th></tr></thead>
+<tbody id="metrics"></tbody></table>
+</section>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const policies = ['FIFO','LRU','LFU','HASERVE_DART'];
+const colors = ['#507aa4','#168790','#cd8221','#9554ab'];
+let data = {};
+let timer;
+function render() {
+  $('run').disabled = data.state === 'running';
+  const labels = {running:'正在回放…', idle:'点击运行回放生成样例数据', failed:'回放失败，请用命令行检查当前环境'};
+  $('status').textContent = labels[data.state] || [data.engine, data.events?.toLocaleString() + ' 次访问', data.elapsed_seconds+' 秒'].join(' · ');
+  $('results').hidden = !data.summary;
+  if (!data.summary) return;
+  const rows = data.summary.filter(r => r.workload === $('workload').value)
+    .sort((a,b) => a.budget_bytes-b.budget_bytes || policies.indexOf(a.policy)-policies.indexOf(b.policy));
+  const metric = $('metric').value;
+  $('heading').textContent = $('metric').selectedOptions[0].text + '与容量';
+  let svg = '';
+  [0,25,50,75,100].forEach(n => {
+    const y = 224 - n*1.86;
+    svg += '<text x="4" y="'+(y+4)+'" fill="#60778b">'+n+'%</text><line x1="55" x2="1085" y1="'+y+'" y2="'+y+'" stroke="#e2e9ef"/>';
+  });
+  const table = $('metrics');
+  table.replaceChildren();
+  rows.forEach((r,i) => {
+    const policy = policies.indexOf(r.policy);
+    const name = policy === 3 ? 'DART' : policies[policy];
+    const size = Number(r.budget_bytes) / 1048576;
+    const rate = Number(r[metric]);
+    const x = 66 + i * 85, y = 224 - rate * 186;
+    svg += '<rect x="'+x+'" y="'+y+'" width="59" height="'+(224-y)+'" rx="3" fill="'+colors[policy]+'"/>';
+    for (const [label,cy] of [[(rate*100).toFixed(1)+'%',y-7],[name,248],[size+' MiB',270]]) {
+      svg += '<text x="'+(x+29.5)+'" y="'+cy+'" text-anchor="middle" fill="#19334c">'+label+'</text>';
+    }
+    const tr = table.insertRow();
+    for (const cell of [name,size+' MiB',r.hits,(r.hit_rate*100).toFixed(2)+'%',(r.byte_hit_rate*100).toFixed(2)+'%',(r.fetched_bytes/1048576).toFixed(3)+' MiB']) {
+      tr.insertCell().textContent = cell;
+    }
+  });
+  $('chart').innerHTML = svg;
+}
+async function refresh() {
+  clearTimeout(timer);
+  try {
+    const response = await fetch('/api/status');
+    if (!response.ok) throw Error();
+    data = await response.json();
+    render();
+  } catch {
+    $('status').textContent = '无法连接本地服务';
+  }
+  timer = setTimeout(refresh, data.state === 'running' ? 800 : 5000);
+}
+$('run').onclick = async () => {
+  $('run').disabled = true;
+  try {
+    const result = await fetch('/api/run', {method:'POST'});
+    if (!result.ok && result.status !== 409) throw Error();
+    await refresh();
+  } catch {
+    $('status').textContent = '提交失败，请检查本地服务';
+    $('run').disabled = false;
+  }
+};
+$('workload').onchange = render;
+$('metric').onchange = render;
+refresh();
+</script>
+</body>
+</html>
